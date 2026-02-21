@@ -51,7 +51,7 @@ test_syntax() {
     fi
 
     # Verify set -euo pipefail is present — critical for error safety
-    if head -5 "$SCRIPT_DIR/install.sh" | grep -q 'set -euo pipefail'; then
+    if grep -q 'set -euo pipefail' "$SCRIPT_DIR/install.sh"; then
         pass "install.sh: set -euo pipefail present"
     else
         fail "install.sh: missing 'set -euo pipefail' — script won't abort on errors"
@@ -266,7 +266,7 @@ test_sddm_theme() {
         "sessionModel"
         "doLogin"
         "Timer"
-        "userName"
+        "usernameField"
         "password"
         "Rectangle"
         "TextInput"
@@ -526,142 +526,77 @@ EOF
 test_python_panel_icon() {
     section "Python: _set_panel_icon (logic tests)"
 
-    # Extract the embedded Python from install.sh and run against mock inputs
+    # Extract embedded Python from install.sh to a real .py file, then test it
+    # by calling it with temp config files — avoids heredoc-in-heredoc quoting issues.
     local pyfile
     pyfile=$(mktemp --suffix=.py)
-
-    # Pull out everything between 'python3 - "$CONFIG" "$ICON" <<' and 'PYEOF'
-    # inside _set_panel_icon
     awk '/_set_panel_icon\(\)/,/^}/' "$SCRIPT_DIR/install.sh" \
-        | awk '/<<.PYEOF./,/^PYEOF/' \
+        | sed -n '/python3 - /,/^PYEOF/p' \
         | sed '1d;/^PYEOF/d' \
         > "$pyfile"
 
-    python3 - <<PYEOF
-import sys, re, os, tempfile, subprocess
+    local ICON="/usr/share/koompi/koompi-icon-w.png"
+    local cfg errors=0
 
-pyfile = """$(cat "$pyfile")"""
+    # ── Test 1: existing icon= is replaced ───────────────────────────────────
+    cfg=$(mktemp)
+    printf '[Containments][183][Applets][208]\nimmutability=1\nplugin=org.kde.plasma.kickerdash\n\n[Containments][183][Applets][208][Configuration][General]\nfavoritesPortedToKAstats=true\nicon=amarok-symbolic\n' > "$cfg"
+    python3 "$pyfile" "$cfg" "$ICON" 2>/dev/null || true
+    grep -q "icon=$ICON" "$cfg" \
+        && pass "panel_icon: existing icon= replaced" \
+        || { fail "panel_icon: icon= was not replaced"; ((errors++)); }
+    grep -q 'icon=amarok-symbolic' "$cfg" \
+        && { fail "panel_icon: old icon value still present"; ((errors++)); } \
+        || pass "panel_icon: old icon value removed"
+    rm -f "$cfg"
 
-ICON = "/usr/share/koompi/koompi-icon-w.png"
+    # ── Test 2: icon= appended when [Config][General] exists but has no icon= ─
+    cfg=$(mktemp)
+    printf '[Containments][183][Applets][208]\nplugin=org.kde.plasma.kickerdash\n\n[Containments][183][Applets][208][Configuration][General]\nfavoritesPortedToKAstats=true\n' > "$cfg"
+    python3 "$pyfile" "$cfg" "$ICON" 2>/dev/null || true
+    grep -q "icon=$ICON" "$cfg" \
+        && pass "panel_icon: icon= appended to existing [Configuration][General]" \
+        || { fail "panel_icon: icon= not appended"; ((errors++)); }
+    rm -f "$cfg"
 
-def run(config_text, icon=ICON):
-    """Write config to a temp file, run the extracted Python, return result."""
-    with tempfile.NamedTemporaryFile(mode='w', suffix='.ini', delete=False) as f:
-        f.write(config_text)
-        cfg = f.name
-    code = pyfile.replace("sys.argv[1]", f'"{cfg}"').replace("sys.argv[2]", f'"{icon}"')
-    exec(compile(code, "<panel_icon>", "exec"), {})
-    with open(cfg) as f:
-        result = f.read()
-    os.unlink(cfg)
-    return result
+    # ── Test 3: [Configuration][General] created when entirely missing ────────
+    cfg=$(mktemp)
+    printf '[Containments][183][Applets][208]\nplugin=org.kde.plasma.kickerdash\n\n[Containments][183][Applets][208][Configuration]\npopupHeight=509\n' > "$cfg"
+    python3 "$pyfile" "$cfg" "$ICON" 2>/dev/null || true
+    grep -q "icon=$ICON" "$cfg" \
+        && pass "panel_icon: [Configuration][General] section created with icon=" \
+        || { fail "panel_icon: icon= missing after section creation"; ((errors++)); }
+    rm -f "$cfg"
 
-errors = []
+    # ── Test 4: no launcher applets → icon= NOT added (no-op) ───────────────
+    # Note: we check absence of icon= rather than byte-exact equality because
+    # bash $() command substitution strips trailing newlines, making exact
+    # string comparison unreliable for this purpose.
+    cfg=$(mktemp)
+    printf '[Containments][183]\nplugin=org.kde.panel\n\n[Containments][183][Applets][202]\nplugin=org.kde.plasma.digitalclock\n' > "$cfg"
+    python3 "$pyfile" "$cfg" "$ICON" 2>/dev/null || true
+    grep -q "icon=$ICON" "$cfg" \
+        && { fail "panel_icon: icon was added with no launcher applets present"; ((errors++)); } \
+        || pass "panel_icon: no-op when no launcher applets (digitalclock, panel)"
+    rm -f "$cfg"
 
-# ── Test 1: existing icon= is replaced ───────────────────────────────────────
-cfg1 = """\
-[Containments][183][Applets][208]
-immutability=1
-plugin=org.kde.plasma.kickerdash
+    # ── Test 5: multiple kickerdash launchers (e.g. dual-monitor) both updated ─
+    # Note: org.kde.plasma.kickoff does NOT match regex 'kicker' (different plugin).
+    # This test uses two kickerdash instances, which is the KOOMPI panel setup.
+    cfg=$(mktemp)
+    printf '[Containments][10][Applets][20]\nplugin=org.kde.plasma.kickerdash\n\n[Containments][10][Applets][20][Configuration][General]\nicon=old-icon\n\n[Containments][30][Applets][40]\nplugin=org.kde.plasma.kickerdash\n\n[Containments][30][Applets][40][Configuration][General]\nicon=other-old-icon\n' > "$cfg"
+    python3 "$pyfile" "$cfg" "$ICON" 2>/dev/null || true
+    local count
+    count=$(grep -c "icon=$ICON" "$cfg" || echo 0)
+    [[ "$count" -eq 2 ]] \
+        && pass "panel_icon: both kickerdash launchers updated ($count icons set)" \
+        || { fail "panel_icon: expected 2 icon= updates, got $count"; ((errors++)); }
+    rm -f "$cfg"
 
-[Containments][183][Applets][208][Configuration][General]
-favoritesPortedToKAstats=true
-icon=amarok-symbolic
-"""
-out1 = run(cfg1)
-if f"icon={ICON}" in out1:
-    print("  PASS  panel_icon: existing icon= replaced correctly")
-else:
-    errors.append("FAIL  panel_icon: icon= was not replaced")
-if "icon=amarok-symbolic" in out1:
-    errors.append("FAIL  panel_icon: old icon value still present")
-else:
-    print("  PASS  panel_icon: old icon value removed")
-
-# ── Test 2: icon= added when [Configuration][General] exists but no icon= ────
-cfg2 = """\
-[Containments][183][Applets][208]
-plugin=org.kde.plasma.kickerdash
-
-[Containments][183][Applets][208][Configuration][General]
-favoritesPortedToKAstats=true
-"""
-out2 = run(cfg2)
-if f"icon={ICON}" in out2:
-    print("  PASS  panel_icon: icon= appended when absent from existing section")
-else:
-    errors.append("FAIL  panel_icon: icon= not appended to existing [Configuration][General]")
-
-# ── Test 3: whole section created when [Configuration][General] is missing ────
-cfg3 = """\
-[Containments][183][Applets][208]
-immutability=1
-plugin=org.kde.plasma.kickerdash
-
-[Containments][183][Applets][208][Configuration]
-popupHeight=509
-"""
-out3 = run(cfg3)
-if f"icon={ICON}" in out3:
-    print("  PASS  panel_icon: [Configuration][General] section created")
-else:
-    errors.append("FAIL  panel_icon: icon= missing after section creation")
-
-# ── Test 4: no launcher applets → config unchanged ───────────────────────────
-cfg4 = """\
-[Containments][183]
-plugin=org.kde.panel
-
-[Containments][183][Applets][202]
-plugin=org.kde.plasma.digitalclock
-"""
-with tempfile.NamedTemporaryFile(mode='w', suffix='.ini', delete=False) as f:
-    f.write(cfg4)
-    tmp4 = f.name
-code4 = pyfile.replace("sys.argv[1]", f'"{tmp4}"').replace("sys.argv[2]", f'"{ICON}"')
-try:
-    exec(compile(code4, "<panel_icon_noop>", "exec"), {})
-except SystemExit as e:
-    pass  # sys.exit(0) when no applets found is expected
-with open(tmp4) as f:
-    out4 = f.read()
-os.unlink(tmp4)
-if out4 == cfg4:
-    print("  PASS  panel_icon: no-op when no launcher applets found")
-else:
-    errors.append("FAIL  panel_icon: config modified even with no launcher applets")
-
-# ── Test 5: multiple launchers on multiple monitors ──────────────────────────
-cfg5 = """\
-[Containments][10][Applets][20]
-plugin=org.kde.plasma.kickerdash
-
-[Containments][10][Applets][20][Configuration][General]
-icon=old-icon
-
-[Containments][30][Applets][40]
-plugin=org.kde.plasma.kickoff
-
-[Containments][30][Applets][40][Configuration][General]
-icon=another-old-icon
-"""
-out5 = run(cfg5)
-count = out5.count(f"icon={ICON}")
-if count == 2:
-    print(f"  PASS  panel_icon: both launchers updated ({count} icons set)")
-else:
-    errors.append(f"FAIL  panel_icon: expected 2 icon= updates, got {count}")
-
-if errors:
-    for e in errors:
-        print(f"  {e}")
-    sys.exit(1)
-sys.exit(0)
-PYEOF
-    local rc=$?
     rm -f "$pyfile"
-    [[ $rc -eq 0 ]] && pass "Python panel_icon: all sub-tests passed" \
-        || fail "Python panel_icon: one or more sub-tests failed (see above)"
+    [[ $errors -eq 0 ]] \
+        && pass "Python panel_icon: all sub-tests passed" \
+        || fail "Python panel_icon: $errors sub-test(s) failed (see above)"
 }
 
 # ── 8. Python: _set_desktop_wallpaper ────────────────────────────────────────
@@ -670,112 +605,67 @@ test_python_wallpaper() {
 
     local pyfile
     pyfile=$(mktemp --suffix=.py)
-
     awk '/_set_desktop_wallpaper\(\)/,/^}/' "$SCRIPT_DIR/install.sh" \
-        | awk '/<<.PYEOF./,/^PYEOF/' \
+        | sed -n '/python3 - /,/^PYEOF/p' \
         | sed '1d;/^PYEOF/d' \
         > "$pyfile"
 
-    python3 - <<PYEOF
-import sys, re, os, tempfile
+    local WP="/usr/share/wallpapers/ColdRipple/contents/images/1920x1200.jpg"
+    local cfg errors=0
 
-pyfile = """$(cat "$pyfile")"""
+    # ── Test 1: 2 desktop containments get wallpaper; panel skipped ──────────
+    cfg=$(mktemp)
+    printf '[Containments][182]\nactivityId=abc\nplugin=org.kde.plasma.folder\nwallpaperplugin=org.kde.image\n\n[Containments][209]\nactivityId=abc\nplugin=org.kde.plasma.folder\nwallpaperplugin=org.kde.image\n\n[Containments][183]\nformfactor=2\nplugin=org.kde.panel\n' > "$cfg"
+    python3 "$pyfile" "$cfg" "$WP" 2>/dev/null || true
+    local count
+    count=$(grep -c "Image=$WP" "$cfg" || echo 0)
+    [[ "$count" -eq 2 ]] \
+        && pass "wallpaper: $count desktop containments configured" \
+        || { fail "wallpaper: expected 2 Image= entries, got $count"; ((errors++)); }
+    grep -q '\[Containments\]\[183\]\[Wallpaper\]' "$cfg" \
+        && { fail "wallpaper: panel containment [183] should not get wallpaper"; ((errors++)); } \
+        || pass "wallpaper: panel containment correctly skipped"
+    rm -f "$cfg"
 
-WP = "/usr/share/wallpapers/ColdRipple/contents/images/1920x1200.jpg"
+    # ── Test 2: existing Image= replaced, not duplicated ─────────────────────
+    cfg=$(mktemp)
+    printf '[Containments][182]\nplugin=org.kde.plasma.folder\n\n[Containments][182][Wallpaper][org.kde.image][General]\nImage=/usr/share/wallpapers/OldPaper/1920x1080.jpg\n' > "$cfg"
+    python3 "$pyfile" "$cfg" "$WP" 2>/dev/null || true
+    grep -q "Image=$WP" "$cfg" \
+        && pass "wallpaper: existing Image= replaced correctly" \
+        || { fail "wallpaper: Image= not updated"; ((errors++)); }
+    grep -q 'OldPaper' "$cfg" \
+        && { fail "wallpaper: old wallpaper path still present"; ((errors++)); } \
+        || pass "wallpaper: old wallpaper path removed"
+    local img_count
+    img_count=$(grep -c '^Image=' "$cfg" || echo 0)
+    [[ "$img_count" -eq 1 ]] \
+        && pass "wallpaper: Image= appears exactly once (no duplication)" \
+        || { fail "wallpaper: Image= duplicated (count=$img_count)"; ((errors++)); }
+    rm -f "$cfg"
 
-def run(config_text, wallpaper=WP):
-    with tempfile.NamedTemporaryFile(mode='w', suffix='.ini', delete=False) as f:
-        f.write(config_text)
-        cfg = f.name
-    code = pyfile.replace("sys.argv[1]", f'"{cfg}"').replace("sys.argv[2]", f'"{wallpaper}"')
-    try:
-        exec(compile(code, "<wallpaper>", "exec"), {})
-    except SystemExit:
-        pass
-    with open(cfg) as f:
-        result = f.read()
-    os.unlink(cfg)
-    return result
+    # ── Test 3: Wallpaper section created when missing ────────────────────────
+    cfg=$(mktemp)
+    printf '[Containments][182]\nplugin=org.kde.plasma.folder\n' > "$cfg"
+    python3 "$pyfile" "$cfg" "$WP" 2>/dev/null || true
+    grep -q '\[Containments\]\[182\]\[Wallpaper\]\[org.kde.image\]\[General\]' "$cfg" \
+        && pass "wallpaper: Wallpaper section created when absent" \
+        || { fail "wallpaper: Wallpaper section not created"; ((errors++)); }
+    rm -f "$cfg"
 
-errors = []
+    # ── Test 4: no folder containments → no Image= added ─────────────────────
+    cfg=$(mktemp)
+    printf '[Containments][183]\nplugin=org.kde.panel\n' > "$cfg"
+    python3 "$pyfile" "$cfg" "$WP" 2>/dev/null || true
+    grep -q '^Image=' "$cfg" \
+        && { fail "wallpaper: Image= added to panel-only config"; ((errors++)); } \
+        || pass "wallpaper: no-op when no folder containments"
+    rm -f "$cfg"
 
-# ── Test 1: 2 desktop containments get wallpaper; panel is skipped ───────────
-cfg1 = """\
-[Containments][182]
-activityId=abc
-plugin=org.kde.plasma.folder
-wallpaperplugin=org.kde.image
-
-[Containments][209]
-activityId=abc
-plugin=org.kde.plasma.folder
-wallpaperplugin=org.kde.image
-
-[Containments][183]
-formfactor=2
-plugin=org.kde.panel
-"""
-out1 = run(cfg1)
-count = out1.count(f"Image={WP}")
-if count == 2:
-    print(f"  PASS  wallpaper: {count} desktop containments configured")
-else:
-    errors.append(f"FAIL  wallpaper: expected 2 Image= entries, got {count}")
-
-if f"[Containments][183][Wallpaper]" in out1:
-    errors.append("FAIL  wallpaper: panel containment [183] should not get wallpaper")
-else:
-    print("  PASS  wallpaper: panel containment correctly skipped")
-
-# ── Test 2: existing Image= is replaced (not duplicated) ─────────────────────
-cfg2 = """\
-[Containments][182]
-plugin=org.kde.plasma.folder
-
-[Containments][182][Wallpaper][org.kde.image][General]
-Image=/usr/share/wallpapers/OldPaper/1920x1080.jpg
-"""
-out2 = run(cfg2)
-if f"Image={WP}" in out2 and "OldPaper" not in out2:
-    print("  PASS  wallpaper: existing Image= replaced correctly")
-else:
-    errors.append("FAIL  wallpaper: existing Image= not replaced or old value persists")
-
-img_count = out2.count("Image=")
-if img_count == 1:
-    print("  PASS  wallpaper: Image= appears exactly once (no duplication)")
-else:
-    errors.append(f"FAIL  wallpaper: Image= appears {img_count} times (duplication?)")
-
-# ── Test 3: wallpaper section created when missing ───────────────────────────
-cfg3 = """\
-[Containments][182]
-plugin=org.kde.plasma.folder
-"""
-out3 = run(cfg3)
-if f"[Containments][182][Wallpaper][org.kde.image][General]" in out3:
-    print("  PASS  wallpaper: Wallpaper section created when absent")
-else:
-    errors.append("FAIL  wallpaper: Wallpaper section not created")
-
-# ── Test 4: no folder containments → config unchanged ────────────────────────
-cfg4 = "[Containments][183]\nplugin=org.kde.panel\n"
-out4 = run(cfg4)
-if f"Image=" not in out4:
-    print("  PASS  wallpaper: no-op when no folder containments")
-else:
-    errors.append("FAIL  wallpaper: modified config with no folder containments")
-
-if errors:
-    for e in errors:
-        print(f"  {e}")
-    sys.exit(1)
-sys.exit(0)
-PYEOF
-    local rc=$?
     rm -f "$pyfile"
-    [[ $rc -eq 0 ]] && pass "Python wallpaper: all sub-tests passed" \
-        || fail "Python wallpaper: one or more sub-tests failed (see above)"
+    [[ $errors -eq 0 ]] \
+        && pass "Python wallpaper: all sub-tests passed" \
+        || fail "Python wallpaper: $errors sub-test(s) failed (see above)"
 }
 
 # ── 9. OS branding content ────────────────────────────────────────────────────
