@@ -1,0 +1,17 @@
+# Editor artifacts
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+
+# macOS
+.DS_Store
+
+# Byte-compiled / cached
+__pycache__/
+*.py[cod]
+
+# Temporary files
+/tmp/
+*.tmp
